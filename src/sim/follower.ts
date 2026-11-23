@@ -2,13 +2,11 @@
  * 1:1 port of pointweaver.core.PathMath (github.com/TASRobotics/pointweaver-lib).
  * If you change the logic there, change it here too, or the ghost lies.
  */
-import type { PathDefinition, PathParams, PathPoint } from '../types.ts';
+import type { PathDefinition, PathParams, PathPoint, TurnDirection } from '../types.ts';
 
 export const EPS = 1e-9;
 /** Braking is planned with this share of the acceleration limit; the rest is left for steering. */
 export const BRAKE_MARGIN = 0.9;
-
-export const smoothstep = (x: number) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
 
 /** signed shortest delta from start to end, in [-180, 180) */
 export const shortestAngleDeg = (startDeg: number, endDeg: number) =>
@@ -45,7 +43,12 @@ export interface ResolvedParams {
   earlyExitRange: number; // NaN when unset
   timeout: number; // Infinity when unset
   interpolate: boolean; // path OR point (on for the path can't be turned off per point)
+  turnDirection: TurnDirection; // the point's own ('auto' when unset); there's no path-wide one
 }
+
+/** cw / ccw from params; anything else counts as auto */
+export const turnOf =(p: PathParams | null | undefined): TurnDirection =>
+  p?.turnDirection === 'cw' || p?.turnDirection === 'ccw' ? p.turnDirection : 'auto';
 
 export function resolve(path: PathParams | null | undefined, point: PathParams | null | undefined): ResolvedParams {
   return {
@@ -55,7 +58,19 @@ export function resolve(path: PathParams | null | undefined, point: PathParams |
     earlyExitRange: point?.earlyExitRange ?? path?.earlyExitRange ?? NaN,
     timeout: point?.timeout ?? path?.timeout ?? Infinity,
     interpolate: path?.interpolate === true || point?.interpolate === true,
+    turnDirection: turnOf(point),
   };
+}
+
+/**
+ * How far to turn (deg) from fromDeg to toDeg going round dir: auto the shorter way, in [-180, 180);
+ * ccw in [0, 360); cw in (-360, 0]. Already facing it = 0 either way.
+ */
+export function turnDeltaDeg(fromDeg: number, toDeg: number, dir: TurnDirection): number {
+  const d = shortestAngleDeg(fromDeg, toDeg);
+  if (dir === 'ccw' && d < 0) return d + 360;
+  if (dir === 'cw' && d > 0) return d - 360;
+  return d;
 }
 
 export const resolveAll = (def: PathDefinition) => (def.points ?? []).map(p => resolve(def.params, p.params));
@@ -136,43 +151,14 @@ export function slew(vx: number, vy: number, tx: number, ty: number, maxDelta: n
 
 /**
  * Heading (deg) to face while driving toward pts[k].
- * interpolate on the sandwich's end point = smooth turn across the whole sandwich (no snapping).
- * interpolate off = aim for the end point's heading as soon as the robot leaves the previous heading point.
+ * interpolate on B: turn from heading point A to B in proportion to the distance covered (no snapping).
+ * interpolate off on B: aim for B's heading as soon as the robot leaves A.
  */
 export function desiredHeadingDeg(
   pts: PathPoint[], prefix: number[], params: ResolvedParams[], k: number,
   poseX: number, poseY: number, startX: number, startY: number, startHeadingDeg: number,
 ): number {
-  const a = prevHeadingIndex(pts, k);
-  const b = nextHeadingIndex(pts, k);
-  const fromDeg = a >= 0 ? pts[a].theta! : startHeadingDeg;
-
-  if (b < 0) return fromDeg;
-  const toDeg = pts[b].theta!;
-
-  if (!params[b].interpolate) return toDeg;
-
-  const [total, remaining] = turnLengths(pts, prefix, params, a, b, k, poseX, poseY, startX, startY);
-  if (total <= EPS) return toDeg;
-  const progress = smoothstep(clamp(1 - remaining / total, 0, 1));
-  return fromDeg + shortestAngleDeg(fromDeg, toDeg) * progress;
-}
-
-/**
- * [total, remaining] of the turn from heading point a to b, along the path. If the robot moves on from b at an
- * early exit range (b isn't the last point), the turn ends there, so there's no jump at the handoff.
- */
-function turnLengths(
-  pts: PathPoint[], prefix: number[], params: ResolvedParams[], a: number, b: number, k: number,
-  poseX: number, poseY: number, startX: number, startY: number,
-): [number, number] {
-  const target = pts[k];
-  const total = a >= 0
-    ? prefix[b] - prefix[a]
-    : dist(startX, startY, pts[0].x, pts[0].y) + prefix[b] - prefix[0];
-  const remaining = dist(poseX, poseY, target.x, target.y) + prefix[b] - prefix[k];
-  const exit = b < pts.length - 1 && !Number.isNaN(params[b].earlyExitRange) ? params[b].earlyExitRange : 0;
-  return [total - exit, Math.max(0, remaining - exit)];
+  return headingCurve(pts, prefix, params, k, poseX, poseY, startX, startY, startHeadingDeg)[0];
 }
 
 /**
@@ -183,19 +169,57 @@ export function desiredHeadingRateDegPerSec(
   pts: PathPoint[], prefix: number[], params: ResolvedParams[], k: number,
   poseX: number, poseY: number, vx: number, vy: number, startX: number, startY: number, startHeadingDeg: number,
 ): number {
-  const a = prevHeadingIndex(pts, k);
-  const b = nextHeadingIndex(pts, k);
-  if (b < 0 || !params[b].interpolate) return 0;
-  const fromDeg = a >= 0 ? pts[a].theta! : startHeadingDeg;
-  const [total, remaining] = turnLengths(pts, prefix, params, a, b, k, poseX, poseY, startX, startY);
-  if (total <= EPS) return 0;
-  const u = 1 - remaining / total;
-  if (u <= 0 || u >= 1) return 0;
+  const slope = headingCurve(pts, prefix, params, k, poseX, poseY, startX, startY, startHeadingDeg)[1];
+  if (slope === 0) return 0;
   const target = pts[k];
   const d = dist(poseX, poseY, target.x, target.y);
   if (d <= EPS) return 0;
+  // the robot moves along the path as fast as it closes on its target
   const closing = ((target.x - poseX) * vx + (target.y - poseY) * vy) / d;
-  return (shortestAngleDeg(fromDeg, pts[b].theta!) * 6 * u * (1 - u) * closing) / total;
+  return slope * closing;
+}
+
+/** [heading (deg), its rate along the path (deg/m)] while driving toward pts[k]. */
+function headingCurve(
+  pts: PathPoint[], prefix: number[], params: ResolvedParams[], k: number,
+  poseX: number, poseY: number, startX: number, startY: number, startHeadingDeg: number,
+): [number, number] {
+  const a = prevHeadingIndex(pts, k);
+  const b = nextHeadingIndex(pts, k);
+  if (b < 0) return [a >= 0 ? pts[a].theta! : startHeadingDeg, 0]; // nothing ahead, hold what we had
+  if (!params[b].interpolate) return [pts[b].theta!, 0];
+  // how far along the path the robot is: where its target is, less how far it still has to go to it
+  const s = prefix[k] - dist(poseX, poseY, pts[k].x, pts[k].y);
+  return turnCurve(pts, prefix, params, a, b, s, dist(startX, startY, pts[0].x, pts[0].y), startHeadingDeg);
+}
+
+/**
+ * [heading, deg/m] at path position s on the turn from heading point a (-1: the robot's start) to b.
+ * The turn is proportional to distance: from A to B along the path, x% of the way there it has turned x% of the way,
+ * so the robot faces each heading at its point. Which turn it's on goes by how far along the path the robot is, not by
+ * which point it's driving to: after moving on from B early it keeps turning into B until it's level with it, then
+ * carries straight on into the next turn. The spin rate follows the robot's speed.
+ */
+function turnCurve(
+  pts: PathPoint[], prefix: number[], params: ResolvedParams[], a: number, b: number, s: number,
+  startDist: number, startHeadingDeg: number,
+): [number, number] {
+  const s0 = a >= 0 ? prefix[a] : -startDist;
+  const s1 = prefix[b];
+  // moved on from A early but not level with it yet: still on the turn into A (if that one is interpolated)
+  if (s < s0 && a >= 0 && params[a].interpolate) {
+    return turnCurve(pts, prefix, params, prevHeadingIndex(pts, a), a, s, startDist, startHeadingDeg);
+  }
+  const y0 = a >= 0 ? pts[a].theta! : startHeadingDeg;
+  const y1 = y0 + turnDeltaDeg(y0, pts[b].theta!, params[b].turnDirection);
+  const b2 = nextHeadingIndex(pts, b + 1);
+  // right at B: carry on into the next turn, so its rate doesn't drop
+  if (s >= s1 && b2 >= 0 && params[b2].interpolate) return turnCurve(pts, prefix, params, b, b2, s, startDist, startHeadingDeg);
+  const h = s1 - s0;
+  if (h <= EPS || s >= s1) return [y1, 0];
+  if (s < s0) return [y0, 0];
+  const rate = (y1 - y0) / h;
+  return [y0 + rate * (s - s0), rate];
 }
 
 export function isPointFinished(

@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react';
-import type { PathDefinition, PathParams } from '../../types';
+import type { PathDefinition, PathParams, TurnDirection } from '../../types';
 import type { HistoryMode } from '../../hooks/usePathEditor';
 import type { ResolvedRobot } from '../../sim/robot';
+import { turnOf } from '../../sim/follower';
 import { IconButton } from '../../components/Icon';
-import { NumberField, Toggle } from '../../components/Controls';
+import { NumberField, Segmented, Toggle } from '../../components/Controls';
 import { removePoint, setEvents, updatePathParams, updatePoint, updatePointParams, wrapDeg } from '../../utils/pathOps';
 
 interface Props {
@@ -22,6 +23,15 @@ interface Props {
 }
 
 const show = (v: number | null | undefined, fallback: string) => (v != null ? String(v) : fallback);
+
+const TURN_OPTIONS: { value: TurnDirection; label: string; title: string }[] = [
+  { value: 'cw', label: 'CW', title: 'Clockwise, even when the other way is shorter' },
+  { value: 'ccw', label: 'CCW', title: 'Counterclockwise, even when the other way is shorter' },
+  { value: 'auto', label: 'Auto', title: 'The shorter way round' },
+];
+
+/** auto is the default, so it's saved as no value */
+const turnParam = (v: TurnDirection) => (v === 'auto' ? null : v);
 
 export function Inspector({
   path, selectedIndex, selectionCount, onDeleteSelection, update, onSelect, duration, stalledAt, robot, eventFocus,
@@ -152,6 +162,13 @@ export function Inspector({
             <Toggle checked={interpOn} disabled={interpForced}
               title={interpForced ? 'On for the whole path (Path: Interpolate heading)' : 'Turn smoothly into this heading'}
               onChange={v => update(updatePointParams(path, i, { interpolate: v ? true : null }))} />
+          </div>
+        )}
+        {point.theta != null && interpOn && (
+          <div className="row-between">
+            <span className="field-label">Turn direction</span>
+            <Segmented label="Turn direction" value={turnOf(ov)} options={TURN_OPTIONS}
+              onChange={v => update(updatePointParams(path, i, { turnDirection: turnParam(v) }))} />
           </div>
         )}
       </div>

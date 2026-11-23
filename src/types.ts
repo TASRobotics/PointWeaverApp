@@ -5,7 +5,12 @@ export interface PathParams {
   earlyExitRange?: number | null;
   timeout?: number | null;
   interpolate?: boolean | null;
+  /** points only: which way an interpolated turn into this heading goes round; unset = auto (the shorter way) */
+  turnDirection?: TurnDirection | null;
 }
+
+/** cw: heading goes down, ccw: heading goes up (headings grow counterclockwise), auto: the shorter way */
+export type TurnDirection = 'cw' | 'ccw' | 'auto';
 
 export interface PathEvent {
   name: string;

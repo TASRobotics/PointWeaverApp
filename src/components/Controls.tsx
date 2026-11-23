@@ -95,3 +95,28 @@ export function Toggle({ checked, onChange, title, disabled }: ToggleProps) {
     </button>
   );
 }
+
+interface SegmentedProps<T extends string> {
+  value: T;
+  options: { value: T; label: string; title: string }[];
+  onChange: (v: T) => void;
+  /** what the group is, for screen readers */
+  label: string;
+  /** shown on hover over the whole group, e.g. why it's disabled */
+  title?: string;
+  disabled?: boolean;
+}
+
+/** A row of buttons where exactly one is picked. */
+export function Segmented<T extends string>({ value, options, onChange, label, title, disabled }: SegmentedProps<T>) {
+  return (
+    <div className={`segmented ${disabled ? 'disabled' : ''}`} role="radiogroup" aria-label={label} title={title}>
+      {options.map(o => (
+        <button key={o.value} type="button" role="radio" aria-checked={o.value === value} disabled={disabled}
+          title={disabled ? undefined : o.title} className={o.value === value ? 'on' : ''} onClick={() => onChange(o.value)}>
+          {o.label}
+        </button>
+      ))}
+    </div>
+  );
+}
